@@ -39,6 +39,7 @@ import {
   runShellCommandAsync,
 } from "../scripts/task-runner.mjs"
 import { createCachedProxyReader } from "../src/proxy.mjs"
+import { checkRemoteQuality } from "../scripts/pirten-quality.mjs"
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 const git = (cwd, ...args) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim()
@@ -654,7 +655,7 @@ test("engineering 验证干净基线、失败回归与修复，新增测试和�
       shellRunner: async (_command, { timeoutMs }) => {
         const stage = stages.length === 0 ? "baseline" : stages.at(-1) === "test" ? "red" : "green"
         stages.push(stage)
-        assert.ok(timeoutMs > 470_000 && timeoutMs <= 480_000, "engineering should share an 8 minute deadline")
+        assert.ok(timeoutMs > 350_000 && timeoutMs <= 360_000, "engineering work phase keeps a 2 minute wrap-up reserve inside the 8 minute budget")
         if (scenario === "missing dependency") return { status: 1, stderr: "xo missing" }
         if (scenario === "no matching tests") return { status: 0, stdout: "ok  pkg/assert 0.02s [no tests to run]\n?  pkg/require [no test files]" }
         if (stage === "baseline") return { status: 0, stdout: "ok  pkg/assert 0.01s\nok  pkg/require 0.02s [no tests to run]" }
@@ -1445,6 +1446,14 @@ test("默认运行产物按来源与模型隔离，仓库台账按工作区共�
 test("直接调用 runTasks 未传台账时默认台账落在工作区外", async (context) => {
   const root = await mkdtemp(join(tmpdir(), "task-runner-direct-ledger-"))
   context.after(() => rm(root, { recursive: true, force: true }))
+  if (process.platform === "win32") {
+    const originalProfile = process.env.USERPROFILE
+    process.env.USERPROFILE = root
+    context.after(() => {
+      if (originalProfile === undefined) delete process.env.USERPROFILE
+      else process.env.USERPROFILE = originalProfile
+    })
+  }
   const repo = join(root, "repo")
   const before = await initGitRepo(repo)
   await writeFile(join(repo, ".gitignore"), ".task-runner-state.json\n")
@@ -2754,6 +2763,297 @@ test("远程质量轮数不足时自动同会话续审、重跑验收并受续�
     await rm(dir, { recursive: true, force: true })
   }
 })
+
+test("远程结果不确定且本地轮数不足时本地兜底续审，远程明确通过则不补", async (context) => {
+  const dir = await mkdtemp(join(tmpdir(), "task-runner-local-fallback-"))
+  context.after(() => rm(dir, { recursive: true, force: true }))
+  const repo = join(dir, "repo")
+  await mkdir(repo, { recursive: true })
+  const sessionId = "01a2c0d0-1313-7b50-bc49-7a5d9227f823"
+  const model = "pirten-longrun/gpt-6.3-astra"
+  const run = async (name, remoteResults, { budget = 60_000, maxContinuations = 2 } = {}) => {
+    const stateFile = join(dir, name + ".json")
+    let inspections = 0
+    let remoteCalls = 0
+    const calls = []
+    const result = await runTasks({
+      tasks: parseManifest({
+        tasks: [{ id: "local-fallback", cwd: repo, prompt: "审查", model }],
+      }).tasks,
+      stateFile,
+      apply: true,
+      maxQualityContinuations: maxContinuations,
+      qualityTimeBudgetMs: budget,
+      execRunner: async (_bin, args) => {
+        calls.push(args)
+        return { status: 0, stdout: `session id: ${sessionId}\n`, stderr: "" }
+      },
+      diffReader: () => "",
+      sessionInspector: async () => {
+        inspections++
+        const turns = inspections === 1 ? 11 : 15
+        return {
+          ok: turns >= 15,
+          userTurns: 2,
+          meaningfulUserTurns: 2,
+          assistantTurns: turns,
+          toolCalls: 1,
+          status: "complete",
+          finishedAt: "2026-12-30T05:00:00.000Z",
+          reasons: turns >= 15 ? [] : ["assistant turns=11 < 15"],
+        }
+      },
+      remoteQualityInspector: async () => {
+        const index = remoteCalls++
+        return remoteResults[Math.min(index, remoteResults.length - 1)]
+      },
+    })
+    return { result, calls, record: loadState(stateFile).tasks["local-fallback"] }
+  }
+  const timeoutRemote = {
+    ok: false,
+    applicable: true,
+    status: "error",
+    reasons: ["quality API request timed out"],
+  }
+  const passRemote = {
+    ok: true,
+    applicable: true,
+    status: "pass",
+    verdict: "pass",
+    record: { verdict: "pass", assistantTurns: 15 },
+    reasons: [],
+  }
+  const shortRemote = {
+    ok: false,
+    applicable: true,
+    status: "pending",
+    verdict: "pending",
+    record: {
+      verdict: "pending",
+      assistantTurns: 14,
+      reasonCode: "short_trajectory",
+      reasonHint: "当前助手已完成 14 轮，至少需要 15 轮。",
+    },
+    reasons: ["remote quality record is still pending for session completion"],
+  }
+
+  const fallback = await run("fallback", [timeoutRemote, passRemote])
+  assert.equal(fallback.result.done, 1, fallback.record.error)
+  assert.equal(fallback.result.failed, 0)
+  assert.equal(fallback.calls.length, 2)
+  assert.equal(fallback.calls[1][1], "resume")
+  assert.equal(fallback.record.qualityContinuations.length, 1)
+  assert.equal(fallback.record.qualityContinuations[0].trigger, "remote_error_local_shortfall")
+  assert.equal(fallback.record.remoteQuality.status, "pass")
+
+  const accepted = await run("accepted", [passRemote])
+  assert.equal(accepted.result.done, 1)
+  assert.equal(accepted.calls.length, 1)
+  assert.deepEqual(accepted.record.qualityContinuations, [])
+  assert.equal(accepted.record.remoteQuality.status, "pass")
+
+  const capped = await run("capped", [shortRemote], { maxContinuations: 1 })
+  assert.equal(capped.result.failed, 1)
+  assert.equal(capped.calls.length, 2)
+  assert.equal(capped.record.qualityContinuations.length, 1)
+})
+
+test("工作预算用尽后转入收尾，续话时间不足记为 deferred 而不是失败", async (context) => {
+  let now = Date.now()
+  context.mock.method(Date, "now", () => now)
+  const dir = await mkdtemp(join(tmpdir(), "task-runner-wrapup-defer-"))
+  context.after(() => rm(dir, { recursive: true, force: true }))
+  const repo = join(dir, "repo")
+  const before = await initGitRepo(repo)
+  const stateFile = join(dir, "state.json")
+  const ledger = join(dir, "repo-ledger.json")
+  const model = "pirten-longrun/gpt-6.3-astra"
+  let remoteCalls = 0
+  const result = await runTasks({
+    tasks: parseManifest({
+      tasks: [{ id: "wrapup-defer", cwd: repo, prompt: "审查", verifyCmd: "npm test", commitChanges: true, model }],
+    }).tasks,
+    stateFile,
+    repoLedgerFile: ledger,
+    apply: true,
+    qualityTimeBudgetMs: 480_000,
+    maxQualityContinuations: 4,
+    execRunner: async () => {
+      now += 440_000
+      return { status: 0, stdout: "session id: 01a2c0d0-1212-7b50-bc49-7a5d9227f823\n", stderr: "" }
+    },
+    shellRunner: async () => ({ status: 0, stdout: "ok", stderr: "" }),
+    diffReader: () => "",
+    sessionInspector: async () => ({
+      ok: false,
+      userTurns: 2,
+      meaningfulUserTurns: 2,
+      assistantTurns: 14,
+      toolCalls: 1,
+      status: "complete",
+      finishedAt: new Date(now).toISOString(),
+      reasons: ["assistant turns=14 < 15"],
+    }),
+    remoteQualityInspector: async () => {
+      remoteCalls++
+      return {
+        ok: false,
+        applicable: true,
+        status: "pending",
+        verdict: "pending",
+        record: {
+          verdict: "pending",
+          assistantTurns: 14,
+          reasonCode: "short_trajectory",
+          reasonHint: "当前助手已完成 14 轮，至少需要 15 轮。",
+        },
+        reasons: ["remote quality record is still pending for session completion"],
+      }
+    },
+  })
+  const record = loadState(stateFile).tasks["wrapup-defer"]
+  assert.equal(result.failed, 0, record.error)
+  assert.equal(result.done, 1)
+  assert.equal(remoteCalls, 1)
+  assert.equal(record.status, "done")
+  assert.match(record.workBudgetCut, /quality time budget exhausted/)
+  assert.equal(record.qualityContinuations.length, 0)
+  assert.equal(record.remoteQuality.status, "deferred")
+  assert.equal(record.commitStatus, "deferred")
+  assert.match(record.commitDeferredReason, /quality continuation deferred/)
+  assert.equal(git(repo, "rev-parse", "HEAD"), before)
+})
+
+test("工作截止前的验收失败仍然阻断任务", async (context) => {
+  let now = Date.now()
+  context.mock.method(Date, "now", () => now)
+  const cwd = await mkdtemp(join(tmpdir(), "task-runner-wrapup-failure-"))
+  context.after(() => rm(cwd, { recursive: true, force: true }))
+  const stateFile = join(cwd, "state.json")
+  const result = await runTasks({
+    tasks: parseManifest({
+      tasks: [{ id: "verify", cwd, prompt: "审查", verifyCmd: "npm test", model: "pirten-longrun/gpt-6.3-astra" }],
+    }).tasks,
+    stateFile,
+    apply: true,
+    qualityTimeBudgetMs: 480_000,
+    execRunner: async () => ({ status: 0, stdout: "session id: 01a2c0d0-1212-7b50-bc49-7a5d9227f823" }),
+    shellRunner: async () => {
+      now += 359_000
+      return { status: 1, stderr: "assertion failed" }
+    },
+    diffReader: () => "",
+    sessionInspector: async () => ({ ok: true, finishedAt: new Date(now).toISOString() }),
+    remoteQualityInspector: async () => ({ applicable: true, ok: true, status: "pass", verdict: "pass" }),
+  })
+  const record = loadState(stateFile).tasks.verify
+  assert.equal(result.failed, 1)
+  assert.match(record.error, /verifyCmd verify failed.*assertion failed/)
+  assert.equal(record.workBudgetCut, undefined)
+  assert.equal(record.remoteQuality, null)
+})
+
+async function runBatchMatch(context, firstVerdict) {
+  const dir = await mkdtemp(join(tmpdir(), "task-runner-batch-match-"))
+  context.after(() => rm(dir, { recursive: true, force: true }))
+  const repos = [join(dir, "schema"), join(dir, "tomli-w")]
+  const before = []
+  for (const repo of repos) before.push(await initGitRepo(repo))
+  const sessionIds = ["01a2c0d0-7777-7b50-bc49-7a5d9227f821", "01a2c0d0-7777-7b50-bc49-7a5d9227f822"]
+  const finished = ["2026-12-30T11:39:28.214Z", "2026-12-30T11:39:27.009Z"]
+  const remoteRecords = [
+    { recorded_at: "2026-12-30T11:39:28Z", user_turns: 3, assistant_turns: 15, ...firstVerdict },
+    { recorded_at: "2026-12-30T11:39:27Z", user_turns: 2, assistant_turns: 15, verdict: "pass" },
+  ]
+  const tasks = parseManifest({
+    tasks: repos.map((cwd, index) => ({
+      id: `batch-${index + 1}`,
+      cwd,
+      prompt: "修复",
+      verifyCmd: "npm test",
+      commitChanges: true,
+      model: "pirten-longrun/gpt-6.3-astra",
+    })),
+  }).tasks
+  const stateFile = join(dir, "state.json")
+  const result = await runTasks({
+    tasks,
+    stateFile,
+    repoLedgerFile: join(dir, "repo-ledger.json"),
+    apply: true,
+    concurrency: 2,
+    execRunner: async (_bin, _args, { cwd }) => {
+      const index = repos.indexOf(cwd)
+      await writeFile(join(cwd, "app.js"), `export const value = ${index + 20}\n`)
+      return { status: 0, stdout: `session id: ${sessionIds[index]}\n`, stderr: "" }
+    },
+    shellRunner: async () => ({ status: 0 }),
+    diffReader: () => "",
+    sessionInspector: async (sessionId) => ({
+      ok: true,
+      userTurns: 2,
+      meaningfulUserTurns: 2,
+      assistantTurns: 15,
+      toolCalls: 1,
+      status: "complete",
+      finishedAt: finished[sessionIds.indexOf(sessionId)],
+      reasons: [],
+    }),
+    remoteQualityInspector: ({ sessionId, quality }) => checkRemoteQuality({
+      sessionId,
+      finishedAt: quality.finishedAt,
+      timeoutMs: 0,
+      fetchReport: async () => ({ records: remoteRecords }),
+    }),
+  })
+  const saved = loadState(stateFile).tasks
+  const ledger = JSON.parse(await readFile(join(dir, "repo-ledger.json"), "utf8")).repos
+  return { result, saved, repos, before, ledger }
+}
+
+test("同批相差约 1.2 秒收尾的会话按批次一对一匹配后各自提交", async (context) => {
+  const { result, saved, repos, before } = await runBatchMatch(context, { verdict: "pass" })
+  assert.equal(result.done, 2, JSON.stringify(saved))
+  assert.equal(result.failed, 0)
+  assert.equal(saved["batch-1"].remoteQuality.status, "pass")
+  assert.equal(saved["batch-1"].remoteQuality.record.recordedAt, "2026-12-30T11:39:28Z")
+  assert.equal(saved["batch-2"].remoteQuality.status, "pass")
+  assert.equal(saved["batch-2"].remoteQuality.record.recordedAt, "2026-12-30T11:39:27Z")
+  assert.equal(saved["batch-1"].commitStatus, "committed")
+  assert.equal(saved["batch-2"].commitStatus, "committed")
+  for (const [index, repo] of repos.entries()) assert.notEqual(git(repo, "rev-parse", "HEAD"), before[index])
+})
+
+for (const status of ["fail", "pending", "retracted"]) {
+  test(`同批混合结算 ${status} + pass 只提交通过的任务`, async (context) => {
+    const firstVerdict = status === "retracted" ? { verdict: "pass", retracted: true } : { verdict: status }
+    const { result, saved, repos, before, ledger } = await runBatchMatch(context, firstVerdict)
+    const first = saved["batch-1"]
+    const second = saved["batch-2"]
+    const pending = status === "pending"
+    assert.equal(git(repos[0], "rev-parse", "HEAD"), before[0], JSON.stringify(first))
+    assert.equal(first.remoteQuality.status, status)
+    assert.equal(first.remoteQuality.ok, false)
+    assert.equal(first.commitAfter, null)
+    assert.equal(first.status, pending ? "done" : "failed")
+    assert.equal(ledger[first.repoKey].status, pending ? "unresolved" : "failed")
+    assert.equal(ledger[first.repoKey].commit, before[0])
+    if (pending) {
+      assert.equal(first.commitStatus, "deferred")
+      assert.match(first.commitDeferredReason, /pending/)
+    } else {
+      assert.match(first.error, /remote quality check failed/)
+      assert.equal(ledger[first.repoKey].error, first.error)
+    }
+    assert.equal(result.failed, pending ? 0 : 1)
+    assert.equal(result.done, pending ? 2 : 1)
+    assert.equal(second.commitStatus, "committed")
+    assert.notEqual(second.commitAfter, before[1])
+    assert.equal(git(repos[1], "rev-parse", "HEAD"), second.commitAfter)
+    assert.equal(ledger[second.repoKey].commit, second.commitAfter)
+  })
+}
 
 test("工程任务远程轮数不足时自动补审并在复验通过后提交", async (context) => {
   const cwd = await mkdtemp(join(tmpdir(), "task-runner-engineering-continue-"))

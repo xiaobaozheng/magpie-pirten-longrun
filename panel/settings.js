@@ -1,10 +1,12 @@
 const settings = document.querySelector("fieldset")
 const fields = settings.elements
-const save = document.querySelector("button")
+const save = document.querySelector("footer button")
 const feedback = document.querySelector("output")
 const compressionStatus = document.querySelector("#compressionStatus")
 const routingSettings = document.querySelector("#routingSettings")
 const routingChoices = document.querySelector("#routingChoices")
+const routingCatalogStatus = document.querySelector("#routingCatalogStatus")
+const routingRefresh = document.querySelector("#routingRefresh")
 const compressionFields = [fields.compactionMode, fields.compactionModel, fields.customModel, fields.routingModel]
 const modelReference = /^[^/\s]+(?:\/[^/\s]+)+$/
 const routingReference = /^(?:group\/[^/\s]+|auto\/[^/\s]+(?:\/[^/\s]+)*)$/
@@ -17,6 +19,8 @@ let nextSaveAt = 0
 let saveTimer
 let saving = false
 let confirmedRoutingModel = ""
+let pastedRoutingChoices = new Map()
+let routingCatalogReloadScheduled = false
 
 function parseProfilesText(raw) {
   const text = String(raw || "").trim()
@@ -112,6 +116,7 @@ function update() {
   routingSettings.hidden = fields.compactionModel.disabled || fields.compactionModel.value !== routingGroupOption
   fields.routingModel.disabled = routingSettings.hidden
   fields.routingChoice.disabled = fields.routingModel.disabled || routingChoices.hidden
+  if (routingRefresh) routingRefresh.disabled = fields.routingModel.disabled
   const guardOff = fields.silentFollowupMode.value === "off"
   fields.silentFollowupIdleMs.disabled = guardOff
   fields.silentFollowupMinAssistants.disabled = guardOff
@@ -153,6 +158,8 @@ function display(options) {
     if (key === "silentFollowupIdleMs") field.value = Number(value) / 1000
     if (key === "qualityRepairModel" && !field.value) field.value = "pirten-longrun/" + value
   }
+  showRoutingCatalog()
+  scheduleRoutingCatalogReload()
   confirmedRoutingModel = fields.routingModel.value
   initial = values()
   settings.disabled = false
@@ -193,6 +200,7 @@ fields.routingModel.addEventListener("blur", () => {
 })
 
 function resetRoutingChoices() {
+  pastedRoutingChoices = new Map()
   fields.routingChoice.replaceChildren()
   fields.routingChoice.value = ""
   routingChoices.hidden = true
@@ -213,6 +221,67 @@ function routingToken(value) {
     .replace(/^[`"'([{<]+/, "")
     .replace(/[`"')\]}>.,;]+$/, "")
   return isSafeRoutingReference(token) ? token : ""
+}
+
+function routingCatalogGroups() {
+  const catalog = globalThis.__LONGRUN_ROUTING_GROUPS__
+  if (!catalog || catalog.version !== 1 || !Array.isArray(catalog.groups)) return new Map()
+  const groups = new Map()
+  for (const entry of catalog.groups) {
+    const id = routingToken(entry?.id)
+    if (!id) continue
+    groups.set(id, routingChoiceLabel(entry?.name, id))
+  }
+  return groups
+}
+
+function showRoutingCatalog() {
+  const catalog = routingCatalogGroups()
+  const groups = new Map([...catalog, ...pastedRoutingChoices])
+  if (groups.size > 0) {
+    const selected = fields.routingModel.value.trim()
+    fields.routingChoice.replaceChildren(new Option("请选择路由组…", ""))
+    for (const [id, label] of groups) fields.routingChoice.add(new Option(label, id))
+    fields.routingChoice.value = groups.has(selected) ? selected : ""
+    routingChoices.hidden = false
+  } else {
+    fields.routingChoice.replaceChildren()
+    fields.routingChoice.value = ""
+    routingChoices.hidden = true
+  }
+  if (!routingCatalogStatus) return
+  if (catalog.size > 0) {
+    routingCatalogStatus.textContent = pastedRoutingChoices.size > 0
+      ? `已自动读取 ${catalog.size} 个路由组，并合并了粘贴内容。`
+      : `已自动读取 ${catalog.size} 个路由组。`
+  } else if (pastedRoutingChoices.size > 0) {
+    routingCatalogStatus.textContent = "当前列表来自粘贴内容。"
+  } else {
+    routingCatalogStatus.textContent = "尚未读取到路由组；打开一次 Magpie 模型列表后点“刷新路由组列表”。"
+  }
+}
+
+function reloadRoutingCatalog() {
+  if (typeof document.createElement !== "function" || !document.head) return
+  if (routingCatalogStatus) routingCatalogStatus.textContent = "正在重新读取路由组列表…"
+  const script = document.createElement("script")
+  script.src = "routing-groups.js?t=" + Date.now()
+  script.onload = () => showRoutingCatalog()
+  script.onerror = () => {
+    if (!routingCatalogStatus) return
+    const count = routingCatalogGroups().size
+    routingCatalogStatus.textContent = count > 0
+      ? `已自动读取 ${count} 个路由组。`
+      : "尚未读取到路由组；请打开一次 Magpie 模型列表或发起一次请求后再刷新。"
+  }
+  document.head.append(script)
+}
+
+function scheduleRoutingCatalogReload() {
+  if (routingCatalogReloadScheduled || routingCatalogGroups().size > 0) return
+  if (typeof document.createElement !== "function" || !document.head) return
+  routingCatalogReloadScheduled = true
+  setTimeout(reloadRoutingCatalog, 800)
 }
 
 function addModelCatalog(catalog, groups) {
@@ -279,15 +348,19 @@ fields.routingModel.addEventListener("paste", event => {
   if (!text.startsWith("{") && !text.startsWith("[") && !/\s/.test(text)) return
   event.preventDefault()
   fields.routingModel.value = confirmedRoutingModel
-  const groups = pastedRoutingGroups(text)
-  fields.routingChoice.replaceChildren(new Option("请选择路由组…", ""))
-  for (const [id, label] of groups) fields.routingChoice.add(new Option(label, id))
-  routingChoices.hidden = groups.size === 0
+  pastedRoutingChoices = pastedRoutingGroups(text)
+  showRoutingCatalog()
+  if (pastedRoutingChoices.size === 0 && routingCatalogGroups().size === 0) {
+    fields.routingChoice.replaceChildren(new Option("请选择路由组…", ""))
+    routingChoices.hidden = true
+  }
   update()
-  compressionStatus.textContent = groups.size > 0
+  compressionStatus.textContent = pastedRoutingChoices.size > 0
     ? "请选择要用于模型压缩的路由组。"
     : "粘贴的内容里没有可用的路由组 ID。"
 })
+
+routingRefresh?.addEventListener("click", () => reloadRoutingCatalog())
 
 function scheduleCompression(modeChanged = false) {
   clearTimeout(saveTimer)

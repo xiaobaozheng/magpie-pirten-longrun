@@ -19,6 +19,7 @@ import {
   fetchPirtenQuality,
   fetchQuality,
   loadAccountProfilesOption,
+  matchRemoteQualityBatch,
   matchRemoteQualityRecord,
   parseCliArgs,
   resolveAllPirtenAuthTokens,
@@ -556,6 +557,127 @@ test("matchRemoteQualityRecord 按完成时间匹配且不依赖远程轮数口�
   assert.equal(ambiguous.status, "ambiguous")
 })
 
+test("matchRemoteQualityBatch 把几乎同时收尾的会话一对一分配，数量或等价最优才判歧义", () => {
+  const schema = { recorded_at: "2026-12-30T11:39:28Z", verdict: "pass", assistant_turns: 15, user_turns: 3 }
+  const tomli = { recorded_at: "2026-12-30T11:39:27Z", verdict: "pass", assistant_turns: 15, user_turns: 2 }
+  const queries = [
+    { id: "schema", finishedAt: "2026-12-30T11:39:28.214Z" },
+    { id: "tomli-w", finishedAt: "2026-12-30T11:39:27.009Z" },
+  ]
+  const paired = matchRemoteQualityBatch([schema, tomli], queries)
+  assert.equal(paired.schema.status, "matched")
+  assert.equal(paired.schema.record.recordedAt, schema.recorded_at)
+  assert.equal(paired.schema.deltaMs, -214)
+  assert.equal(paired["tomli-w"].status, "matched")
+  assert.equal(paired["tomli-w"].record.recordedAt, tomli.recorded_at)
+  assert.equal(paired["tomli-w"].deltaMs, -9)
+
+  const single = matchRemoteQualityBatch([schema], [{ id: "only", finishedAt: "2026-12-30T11:39:28.100Z" }])
+  assert.equal(single.only.status, "matched")
+
+  const short = matchRemoteQualityBatch([schema, tomli], queries.slice(0, 1))
+  assert.equal(short.schema.status, "ambiguous")
+  assert.equal(short.schema.record, null)
+  assert.equal(short.schema.candidates.length, 2)
+
+  const identical = [
+    { recorded_at: "2026-12-30T11:39:28Z", verdict: "pass", assistant_turns: 15 },
+    { recorded_at: "2026-12-30T11:39:28Z", verdict: "pending", assistant_turns: 15 },
+  ]
+  const tied = matchRemoteQualityBatch(identical, [
+    { id: "first", finishedAt: "2026-12-30T11:39:28.000Z" },
+    { id: "second", finishedAt: "2026-12-30T11:39:28.000Z" },
+  ])
+  assert.equal(tied.first.status, "ambiguous")
+  assert.equal(tied.second.status, "ambiguous")
+
+  const byTurns = matchRemoteQualityBatch([
+    { recorded_at: "2026-12-30T11:39:28Z", verdict: "pass", assistant_turns: 15 },
+    { recorded_at: "2026-12-30T11:39:28Z", verdict: "pass", assistant_turns: 19 },
+  ], [
+    { id: "fifteen", finishedAt: "2026-12-30T11:39:28.000Z", assistantTurns: 15 },
+    { id: "nineteen", finishedAt: "2026-12-30T11:39:28.000Z", assistantTurns: 19 },
+  ])
+  assert.equal(byTurns.fifteen.status, "matched")
+  assert.equal(byTurns.fifteen.record.assistantTurns, 15)
+  assert.equal(byTurns.nineteen.record.assistantTurns, 19)
+
+  const anchorRecords = [
+    { recorded_at: "2026-12-30T11:39:26Z", session_id: "sid-b", verdict: "pass" },
+    { recorded_at: "2026-12-30T11:39:28Z", session_id: "sid-a", verdict: "pass" },
+  ]
+  const { candidates } = matchRemoteQualityRecord(anchorRecords, { finishedAt: "2026-12-30T11:39:27.900Z" })
+  const anchored = matchRemoteQualityBatch(candidates, [
+    { id: "a", sessionId: "sid-a", finishedAt: "2026-12-30T11:39:27.900Z" },
+    { id: "b", sessionId: "sid-b", finishedAt: "2026-12-30T11:39:27.900Z" },
+  ])
+  assert.equal(anchored.a.record.recordedAt, "2026-12-30T11:39:28Z")
+  assert.equal(anchored.b.record.recordedAt, "2026-12-30T11:39:26Z")
+
+  const invalid = matchRemoteQualityBatch([schema], [{ id: "bad", finishedAt: "not-a-date" }])
+  assert.equal(invalid.bad.status, "invalid")
+  const missing = matchRemoteQualityBatch([schema], [{ id: "late", finishedAt: "2026-12-30T12:00:00.000Z" }])
+  assert.equal(missing.late.status, "missing")
+})
+
+test("checkRemoteQuality 的 minRequestMs 在剩余时间不足时不发注定超时的请求", async () => {
+  let requests = 0
+  const result = await checkRemoteQuality({
+    sessionId: "session-min-request",
+    model: "pirten-longrun/gpt-6.3-astra",
+    finishedAt: "2026-12-29T13:36:58.419Z",
+    timeoutMs: 5_000,
+    minRequestMs: 1_000,
+    deadlineMs: 1_500,
+    now: () => 1_000,
+    fetchReport: async () => {
+      requests++
+      return { records: [] }
+    },
+  })
+  assert.equal(requests, 0)
+  assert.equal(result.attempts, 0)
+  assert.equal(result.ok, false)
+  assert.equal(result.status, "error")
+  assert.match(result.reasons.join("; "), /timed out/)
+
+  let polled = 0
+  let nowMs = 1_000
+  const waited = await checkRemoteQuality({
+    sessionId: "session-min-request-ok",
+    model: "pirten-longrun/gpt-6.3-astra",
+    finishedAt: "2026-12-29T13:36:58.419Z",
+    timeoutMs: 5_000,
+    minRequestMs: 1_000,
+    pollIntervalMs: 1_000,
+    now: () => nowMs,
+    sleepImpl: async (ms) => { nowMs += ms },
+    fetchReport: async () => {
+      polled++
+      if (polled === 1) return { records: [] }
+      return { records: [{ recorded_at: "2026-12-29T13:36:58Z", verdict: "pass" }] }
+    },
+  })
+  assert.equal(polled, 2)
+  assert.equal(waited.ok, true)
+
+  const lastReport = await checkRemoteQuality({
+    finishedAt: "2026-12-29T13:36:58.419Z",
+    timeoutMs: 1_500,
+    minRequestMs: 1_000,
+    pollIntervalMs: 1_000,
+    now: () => nowMs,
+    sleepImpl: async (ms) => { nowMs += ms },
+    fetchReport: async () => ({ records: [
+      { recorded_at: "2026-12-29T13:36:58Z", verdict: "pass" },
+      { recorded_at: "2026-12-29T13:36:59Z", verdict: "pending" },
+    ] }),
+  })
+  assert.equal(lastReport.attempts, 1)
+  assert.equal(lastReport.status, "ambiguous")
+  assert.equal(lastReport.candidates.length, 2)
+})
+
 test("checkRemoteQuality 轮询到 pass，遇 fail 或缺失失败，非 Pirten 跳过", async () => {
   const reports = [
     { records: [] },
@@ -747,6 +869,59 @@ test("checkRemoteQuality 跨页同键记录撤回优先，顺序无关，普通�
     assert.equal(result.status, expected)
     assert.equal(result.ok, expected === "pass")
     assert.equal(result.record.retracted, expected === "retracted")
+  }
+})
+
+test("同秒同轮次的会话保留各自的记录，精确匹配区分撤回，缺少会话号则待核", async () => {
+  const finishedAt = "2026-12-30T11:39:27Z"
+  const shared = { recorded_at: finishedAt, verdict: "pass", user_turns: 2, assistant_turns: 15 }
+  const recent = [
+    { ...shared, session_id: "a", retracted: true },
+    { ...shared, session_id: "b" },
+  ]
+  const check = sessionId => checkRemoteQuality({
+    sessionId, finishedAt, timeoutMs: 0,
+    fetchReport: async () => ({ recent }),
+  })
+  const unbound = await check("")
+  assert.equal(unbound.status, "ambiguous")
+  assert.equal(unbound.candidates.length, 2)
+  const a = await check("a")
+  const b = await check("b")
+  assert.equal(a.status, "retracted")
+  assert.equal(a.record.session_id, "a")
+  assert.equal(b.status, "pass")
+  assert.equal(b.record.session_id, "b")
+  const unrelated = await check("c")
+  assert.equal(unrelated.status, "missing")
+  assert.equal(unrelated.ok, false)
+  const withAnonymous = matchRemoteQualityBatch([recent[1], shared], [
+    { id: "b", sessionId: "b", finishedAt },
+    { id: "c", sessionId: "c", finishedAt },
+  ])
+  assert.equal(withAnonymous.b.record.session_id, "b")
+  assert.equal(withAnonymous.c.status, "matched")
+  assert.equal(withAnonymous.c.record.session_id, undefined)
+})
+
+test("同秒记录缺少轮数时，轮询摘要与原记录都保留分配歧义", async () => {
+  const finishedAt = "2026-12-30T11:39:27Z"
+  const queries = [
+    { id: "first", finishedAt, assistantTurns: 13, userTurns: 2 },
+    { id: "second", finishedAt, assistantTurns: 17, userTurns: 4 },
+  ]
+  for (const counts of [{ assistant_turns: 15 }, { user_turns: 3 }]) {
+    const records = [
+      { recorded_at: finishedAt, verdict: "pass", ...counts },
+      { recorded_at: finishedAt, verdict: "fail" },
+    ]
+    const poll = await checkRemoteQuality({ finishedAt, timeoutMs: 0, fetchReport: async () => records })
+    assert.equal(poll.status, "ambiguous")
+    for (const input of [records, poll.candidates]) {
+      const batch = matchRemoteQualityBatch(input, queries)
+      assert.equal(batch.first.status, "ambiguous")
+      assert.equal(batch.second.status, "ambiguous")
+    }
   }
 })
 

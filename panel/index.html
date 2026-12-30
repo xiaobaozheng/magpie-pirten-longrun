@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>LongRun 设置</title>
   <script src="_magpie/bridge.js"></script>
+  <script src="routing-groups.js" defer></script>
   <script src="settings.js" defer></script>
   <style>
     body { padding: 4px 0; }
@@ -60,7 +61,8 @@
           <select name="routingChoice" disabled></select>
         </label>
       </div>
-      <p id="routingHint">填写 Magpie 路由页显示的完整 ID，或在 ID 框内粘贴 <code>magpie groups</code> 的输出再选择。成员由 Magpie 路由组决定；如果组内包含 Pirten provider，摘要也会发送给该成员，请只选择确认不含 Pirten 的组。</p>
+      <p id="routingHint">面板会自动读取 Magpie 网关的路由组；列表为空时可点下方按钮重新读取，也可把 <code>magpie groups</code>、<code>magpie models</code> 或 <code>/v1/models</code> 的 JSON 粘贴到 ID 框后选择。<span id="routingCatalogStatus" role="status" aria-live="polite"></span> 成员由 Magpie 路由组决定；如果组内包含 Pirten provider，摘要也会发送给该成员，请只选择确认不含 Pirten 的组。</p>
+      <button type="button" id="routingRefresh" disabled>刷新路由组列表</button>
     </div>
     <p><strong id="compressionStatus" role="status">压缩设置自动保存。</strong> 模型压缩会将上下文发给所选模型或路由组成员，调用失败时使用本地压缩。</p>
     <div class="row">

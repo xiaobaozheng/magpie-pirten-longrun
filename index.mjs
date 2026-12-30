@@ -1,11 +1,19 @@
 import { BASE, ICON, MODELS, PROVIDER, PROVIDER_NAME, SDK, staticModels } from "./src/context.mjs"
 import { createAliasStore } from "./src/continuity.mjs"
-import { createLoader } from "./src/loader.mjs"
+import { chooseUserAgent, createLoader } from "./src/loader.mjs"
+import { createRoutingGroupCatalog } from "./src/routing-groups.mjs"
 
 export const MagpiePirtenLongRunPlugin = async (_ctx = {}, options = {}) => {
   const stateDir = typeof options?.stateDir === "string" && options.stateDir.trim() ? options.stateDir : undefined
   const store = createAliasStore({ stateDir })
   const loader = createLoader({ store, options })
+  const host = _ctx && typeof _ctx === "object" ? _ctx : {}
+  const routingGroups = createRoutingGroupCatalog({ userAgent: chooseUserAgent("") })
+
+  if (host.magpie && String(process.env.MAGPIE_ADDR ?? "").trim()) {
+    const timer = setTimeout(() => { void routingGroups.refresh() }, 0)
+    timer.unref?.()
+  }
 
   return {
     config: async (cfg) => {
@@ -38,7 +46,10 @@ export const MagpiePirtenLongRunPlugin = async (_ctx = {}, options = {}) => {
     provider: {
       id: PROVIDER,
       localModels: true,
-      async models() {
+      async models(_input, context) {
+        if (host.magpie && !context?.local && String(process.env.MAGPIE_ADDR ?? "").trim()) {
+          await routingGroups.refresh()
+        }
         return staticModels()
       },
     },

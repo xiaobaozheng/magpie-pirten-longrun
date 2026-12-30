@@ -278,17 +278,18 @@ function sanitizeRecord(record) {
   return rest
 }
 
-function qualityRecordKey(record) {
+function qualityRecordKey(record, timestamp = record?.recorded_at || record?.recordedAt || "") {
   const parts = [
-    record?.recorded_at || "",
+    timestamp,
     record?.deadline || "",
-    record?.judged_at || "",
+    record?.judged_at || record?.judgedAt || "",
     record?.verdict || "",
-    record?.user_turns ?? "",
-    record?.assistant_turns ?? "",
-    record?.reason_code || "",
+    record?.user_turns ?? record?.userTurns ?? "",
+    record?.assistant_turns ?? record?.assistantTurns ?? "",
+    record?.reason_code || record?.reasonCode || "",
+    record?.session_id || "",
+    record?.account_source || record?.accountSource || "",
   ]
-  if (record?.account_source) parts.push(record.account_source)
   return parts.join("|")
 }
 
@@ -859,51 +860,261 @@ export function parseFinishedAtMs(finishedAt) {
   return typeof finishedAt === "number" ? finishedAt : Date.parse(finishedAt || "")
 }
 
-export function matchRemoteQualityRecord(records, {
-  finishedAt,
-  toleranceMs = DEFAULT_REMOTE_MATCH_TOLERANCE_MS,
-} = {}) {
-  const finishedMs = parseFinishedAtMs(finishedAt)
-  if (!Number.isFinite(finishedMs)) {
-    return { status: "invalid", record: null, deltaMs: null, candidates: [] }
-  }
-  const tolerance = Math.max(0, Number(toleranceMs) || 0)
-  const matches = []
-  for (const record of dedupeRecords(records)) {
-    const recordedMs = Date.parse(record?.recorded_at || "")
-    if (!Number.isFinite(recordedMs)) continue
-    const deltaMs = recordedMs - finishedMs
-    if (Math.abs(deltaMs) <= tolerance) matches.push({ record, deltaMs })
-  }
-  matches.sort((left, right) => Math.abs(left.deltaMs) - Math.abs(right.deltaMs))
-  if (!matches.length) return { status: "missing", record: null, deltaMs: null, candidates: [] }
-  if (matches.length > 1) return { status: "ambiguous", record: null, deltaMs: null, candidates: matches }
-  return { status: "matched", record: matches[0].record, deltaMs: matches[0].deltaMs, candidates: matches }
+const BATCH_MATCH_DELTA_SCALE = 1_000_000
+const BATCH_MATCH_MAX_QUERIES = 12
+
+function recordTimestampMs(record) {
+  return Date.parse(record?.recorded_at || record?.recordedAt || "")
 }
 
-function summarizeRecord(record) {
+function normalizeBatchRecords(records) {
+  const map = new Map()
+  for (const row of Array.isArray(records) ? records : []) {
+    if (!object(row)) continue
+    const recordedMs = recordTimestampMs(row)
+    if (!Number.isFinite(recordedMs)) continue
+    const key = qualityRecordKey(row, recordedMs)
+    if (map.get(key)?.raw?.retracted && !row.retracted) continue
+    map.set(key, { raw: sanitizeRecord(row), recordedMs, key })
+  }
+  return [...map.values()]
+}
+
+function parseTurnCount(value) {
+  if (typeof value === "string" && value.trim() === "") return null
+  if (typeof value !== "string" && typeof value !== "number") return null
+  const count = Number(value)
+  return Number.isFinite(count) ? count : null
+}
+
+// 轮数仅在时间成本相同时用于比较。摘要用 null 表示缺失，不能当作 0 轮。
+function turnMismatchCost(query, record) {
+  let total = 0
+  const pairs = [
+    [query?.assistantTurns, record?.assistant_turns ?? record?.assistantTurns],
+    [query?.userTurns, record?.user_turns ?? record?.userTurns],
+  ]
+  for (const [left, right] of pairs) {
+    const a = parseTurnCount(left)
+    const b = parseTurnCount(right)
+    if (a === null || b === null) continue
+    total += Math.abs(a - b)
+  }
+  return Math.min(1_000, total)
+}
+
+function summarizeCandidateList(candidates) {
+  return candidates.map((item) => summarizeRecord(item.entry.raw))
+}
+
+function matchedCandidate(candidate, candidates) {
+  return {
+    status: "matched",
+    record: summarizeRecord(candidate.entry.raw),
+    deltaMs: candidate.deltaMs,
+    candidates: summarizeCandidateList(candidates),
+  }
+}
+
+function ambiguousQueries(items) {
+  return items.map((item) => ({
+    status: "ambiguous",
+    record: null,
+    deltaMs: null,
+    candidates: summarizeCandidateList(item.candidates),
+  }))
+}
+
+function solveAssignment(componentQueries, componentRecords) {
+  const n = componentQueries.length
+  const costs = componentQueries.map((item) => componentRecords.map((entry) => {
+    const candidate = item.candidates.find(c => c.entry === entry)
+    if (!candidate) return Infinity
+    return Math.abs(candidate.deltaMs) * BATCH_MATCH_DELTA_SCALE + turnMismatchCost(item.query, entry.raw)
+  }))
+  const size = 1 << n
+  const best = new Array(size).fill(Infinity)
+  const ways = new Array(size).fill(0)
+  const pick = new Array(size).fill(-1)
+  best[0] = 0
+  ways[0] = 1
+  for (let mask = 0; mask < size; mask++) {
+    if (!Number.isFinite(best[mask])) continue
+    let index = 0
+    for (let bits = mask; bits; bits &= bits - 1) index++
+    if (index >= n) continue
+    for (let j = 0; j < n; j++) {
+      if (mask & (1 << j)) continue
+      const cost = costs[index][j]
+      if (!Number.isFinite(cost)) continue
+      const next = mask | (1 << j)
+      const value = best[mask] + cost
+      if (value < best[next]) {
+        best[next] = value
+        ways[next] = ways[mask]
+        pick[next] = j
+      } else if (value === best[next]) {
+        ways[next] = Math.min(2, ways[next] + ways[mask])
+      }
+    }
+  }
+  if (!Number.isFinite(best[size - 1]) || ways[size - 1] !== 1) return null
+  const assignment = new Array(n).fill(-1)
+  let mask = size - 1
+  for (let index = n - 1; index >= 0; index--) {
+    const j = pick[mask]
+    if (j < 0) return null
+    assignment[index] = j
+    mask ^= 1 << j
+  }
+  return assignment
+}
+
+// 先固定唯一的会话 ID 匹配，再为同一时间窗口内的其余会话求唯一最优分配。
+export function matchRemoteQualityBatch(records, queries, {
+  toleranceMs = DEFAULT_REMOTE_MATCH_TOLERANCE_MS,
+} = {}) {
+  const pool = normalizeBatchRecords(records)
+  const byKey = new Map(pool.map((entry) => [entry.key, entry]))
+  const tolerance = Math.max(0, Number(toleranceMs) || 0)
+  const results = {}
+  const pending = []
+  for (const query of Array.isArray(queries) ? queries : []) {
+    if (!object(query) || query.id == null) continue
+    const id = String(query.id)
+    const finishedMs = parseFinishedAtMs(query.finishedAt)
+    if (!Number.isFinite(finishedMs)) {
+      results[id] = { status: "invalid", record: null, deltaMs: null, candidates: [] }
+      continue
+    }
+    const candidates = []
+    const sessionId = String(query.sessionId || "").trim()
+    for (const entry of pool) {
+      const deltaMs = entry.recordedMs - finishedMs
+      if (Math.abs(deltaMs) > tolerance) continue
+      const recordedId = String(entry.raw.session_id || "").trim()
+      if (sessionId && recordedId && recordedId !== sessionId) continue
+      candidates.push({ entry, deltaMs, exactSession: Boolean(sessionId && recordedId) })
+    }
+    candidates.sort((left, right) => Math.abs(left.deltaMs) - Math.abs(right.deltaMs))
+    if (!candidates.length) {
+      results[id] = { status: "missing", record: null, deltaMs: null, candidates: [] }
+      continue
+    }
+    pending.push({ id, query, finishedMs, candidates })
+  }
+
+  const taken = new Set()
+  const unresolved = []
+  for (const item of pending) {
+    const anchors = item.candidates.filter(candidate => candidate.exactSession && !taken.has(candidate.entry.key))
+    if (anchors.length === 1) {
+      taken.add(anchors[0].entry.key)
+      results[item.id] = matchedCandidate(anchors[0], item.candidates)
+      continue
+    }
+    unresolved.push(item)
+  }
+
+  const remaining = unresolved.map((item) => ({
+    ...item,
+    candidates: item.candidates.filter((candidate) => !taken.has(candidate.entry.key)),
+  }))
+  for (const item of remaining) {
+    if (item.candidates.length) continue
+    results[item.id] = { status: "ambiguous", record: null, deltaMs: null, candidates: [] }
+  }
+  const active = remaining.filter((item) => item.candidates.length)
+  if (!active.length) return results
+
+  const parent = new Map(active.map((item) => [item.id, item.id]))
+  const find = (id) => {
+    let root = id
+    while (parent.get(root) !== root) root = parent.get(root)
+    let cursor = id
+    while (parent.get(cursor) !== cursor) {
+      const next = parent.get(cursor)
+      parent.set(cursor, root)
+      cursor = next
+    }
+    return root
+  }
+  const union = (left, right) => {
+    const a = find(left)
+    const b = find(right)
+    if (a !== b) parent.set(a, b)
+  }
+  const firstQueryByRecord = new Map()
+  for (const item of active) {
+    for (const candidate of item.candidates) {
+      const owner = firstQueryByRecord.get(candidate.entry.key)
+      if (owner) union(owner, item.id)
+      else firstQueryByRecord.set(candidate.entry.key, item.id)
+    }
+  }
+  const groups = new Map()
+  for (const item of active) {
+    const root = find(item.id)
+    if (!groups.has(root)) groups.set(root, [])
+    groups.get(root).push(item)
+  }
+  for (const group of groups.values()) {
+    const recordKeys = [...new Set(group.flatMap((item) => item.candidates.map((candidate) => candidate.entry.key)))]
+    const componentRecords = recordKeys.map((key) => byKey.get(key)).filter(Boolean)
+    if (componentRecords.length !== group.length || group.length > BATCH_MATCH_MAX_QUERIES) {
+      const ambiguous = ambiguousQueries(group)
+      group.forEach((item, index) => { results[item.id] = ambiguous[index] })
+      continue
+    }
+    const assignment = solveAssignment(group, componentRecords)
+    if (!assignment) {
+      const ambiguous = ambiguousQueries(group)
+      group.forEach((item, index) => { results[item.id] = ambiguous[index] })
+      continue
+    }
+    group.forEach((item, index) => {
+      const entry = componentRecords[assignment[index]]
+      results[item.id] = {
+        status: "matched",
+        record: summarizeRecord(entry.raw),
+        deltaMs: entry.recordedMs - item.finishedMs,
+        candidates: summarizeCandidateList(item.candidates),
+      }
+    })
+  }
+  return results
+}
+
+export function matchRemoteQualityRecord(records, {
+  finishedAt,
+  sessionId = "",
+  toleranceMs = DEFAULT_REMOTE_MATCH_TOLERANCE_MS,
+} = {}) {
+  const result = matchRemoteQualityBatch(records, [{ id: "session", sessionId, finishedAt }], { toleranceMs }).session
+  return result || { status: "invalid", record: null, deltaMs: null, candidates: [] }
+}
+
+export function summarizeRemoteQualityRecord(record) {
   if (!object(record)) return null
   const reason = record.all_reasons?.[0]
-  const numberOrNull = (value) => {
-    if (value == null || value === "") return null
-    const number = Number(value)
-    return Number.isFinite(number) ? number : null
-  }
   return {
-    recordedAt: record.recorded_at || null,
-    judgedAt: record.judged_at || null,
+    recordedAt: record.recorded_at || record.recordedAt || null,
+    ...(record.session_id ? { session_id: record.session_id } : {}),
+    judgedAt: record.judged_at || record.judgedAt || null,
     verdict: record.verdict || null,
-    userTurns: numberOrNull(record.user_turns),
-    assistantTurns: numberOrNull(record.assistant_turns),
-    reasonCode: record.reason_code || reason?.code || "",
-    reasonLabel: record.reason_label || reason?.label || "",
-    reasonHint: record.reason_hint || reason?.hint || "",
+    userTurns: parseTurnCount(record.user_turns ?? record.userTurns),
+    assistantTurns: parseTurnCount(record.assistant_turns ?? record.assistantTurns),
+    reasonCode: record.reason_code || record.reasonCode || reason?.code || "",
+    reasonLabel: record.reason_label || record.reasonLabel || reason?.label || "",
+    reasonHint: record.reason_hint || record.reasonHint || reason?.hint || "",
     adoption: record.adoption || "",
     deadline: record.deadline || "",
     retracted: Boolean(record.retracted),
-    ...(record.account_source ? { accountSource: record.account_source } : {}),
+    ...(record.account_source || record.accountSource ? { accountSource: record.account_source || record.accountSource } : {}),
   }
 }
+
+const summarizeRecord = summarizeRemoteQualityRecord
 
 function reportRecords(report) {
   if (Array.isArray(report)) return dedupeRecords(report)
@@ -921,6 +1132,22 @@ function failureReason(summary) {
   return `remote verdict=${summary.verdict || "unknown"}`
 }
 
+// 单次轮询和批次分配都以最终匹配的记录为准，包括已经撤回的 pass。
+export function evaluateRemoteQualityRecord(record) {
+  const verdict = record.verdict || null
+  const status = record.retracted ? "retracted" : verdict || "pending"
+  const reasons = []
+  if (record.retracted) {
+    reasons.push("remote quality record was retracted")
+  } else if (status === "pending") {
+    reasons.push("remote quality record is still pending")
+  } else if (status !== "pass") {
+    reasons.push(failureReason(record))
+    if (record.reasonHint) reasons.push(record.reasonHint)
+  }
+  return { ok: status === "pass", status, verdict, record, reasons }
+}
+
 export async function checkRemoteQuality({
   sessionId = "",
   finishedAt = "",
@@ -928,6 +1155,7 @@ export async function checkRemoteQuality({
   timeoutMs = DEFAULT_REMOTE_WAIT_MS,
   pollIntervalMs = DEFAULT_REMOTE_POLL_MS,
   toleranceMs = DEFAULT_REMOTE_MATCH_TOLERANCE_MS,
+  minRequestMs = 0,
   deadlineMs = null,
   fetchReport = null,
   request = runCurl,
@@ -975,6 +1203,7 @@ export async function checkRemoteQuality({
 
   const waitMs = Math.max(0, Number(timeoutMs) || 0)
   const taskDeadline = deadlineMs != null && Number.isFinite(Number(deadlineMs)) ? Number(deadlineMs) : Infinity
+  const minRequestBudgetMs = Math.max(0, Number(minRequestMs) || 0)
   // A zero wait disables polling, while a single report may still require several pages.
   const hardDeadline = Math.min(startedAtMs + (waitMs || 30_000), taskDeadline)
   let attempts = 0
@@ -1017,7 +1246,9 @@ export async function checkRemoteQuality({
       },
       (url, options) => {
         const remaining = hardDeadline - now()
-        if (remaining <= 0) throw new Error("quality API request timed out")
+        if (remaining <= 0 || (minRequestBudgetMs > 0 && remaining < minRequestBudgetMs)) {
+          throw new Error("quality API request timed out")
+        }
         return request(url, { ...options, timeoutMs: Math.min(options.timeoutMs, remaining) })
       },
     )
@@ -1049,6 +1280,7 @@ export async function checkRemoteQuality({
       verdict: lastSummary?.verdict || null,
       record: lastSummary,
       matchDeltaMs: lastMatch?.deltaMs ?? null,
+      candidates: Array.isArray(lastMatch?.candidates) ? lastMatch.candidates : [],
       attempts,
       durationMs: now() - startedAtMs,
       checkedAt: new Date(now()).toISOString(),
@@ -1057,66 +1289,29 @@ export async function checkRemoteQuality({
   }
 
   for (;;) {
-    if (now() >= hardDeadline) {
-      lastError = "quality API request timed out"
+    const remainingBeforeRequest = hardDeadline - now()
+    if (remainingBeforeRequest <= 0 || (minRequestBudgetMs > 0 && remainingBeforeRequest < minRequestBudgetMs)) {
+      if (!attempts) lastError = "quality API request timed out"
       return timeoutResult()
     }
     attempts++
     try {
       const report = await loadReport()
       if (now() > hardDeadline) throw new Error("quality API request timed out")
-      const match = matchRemoteQualityRecord(reportRecords(report), { finishedAt: finishedMs, toleranceMs })
+      const match = matchRemoteQualityRecord(reportRecords(report), { sessionId, finishedAt: finishedMs, toleranceMs })
       lastMatch = match
       if (match.status === "matched") {
-        const summary = summarizeRecord(match.record)
-        if (summary.retracted) {
+        const result = evaluateRemoteQualityRecord(match.record)
+        if (result.status !== "pending") {
           return {
-            ok: false,
+            ...result,
             applicable: true,
-            status: "retracted",
             sessionId: sessionId || null,
             finishedAt,
-            verdict: summary.verdict,
-            record: summary,
             matchDeltaMs: match.deltaMs,
             attempts,
             durationMs: now() - startedAtMs,
             checkedAt: new Date(now()).toISOString(),
-            reasons: ["remote quality record was retracted"],
-          }
-        }
-        if (summary.verdict === "pass" && !summary.retracted) {
-          return {
-            ok: true,
-            applicable: true,
-            status: "pass",
-            sessionId: sessionId || null,
-            finishedAt,
-            verdict: summary.verdict,
-            record: summary,
-            matchDeltaMs: match.deltaMs,
-            attempts,
-            durationMs: now() - startedAtMs,
-            checkedAt: new Date(now()).toISOString(),
-            reasons: [],
-          }
-        }
-        if (summary.verdict === "fail" || (summary.verdict && summary.verdict !== "pending")) {
-          const reasons = [failureReason(summary)]
-          if (summary.reasonHint) reasons.push(summary.reasonHint)
-          return {
-            ok: false,
-            applicable: true,
-            status: summary.verdict || "fail",
-            sessionId: sessionId || null,
-            finishedAt,
-            verdict: summary.verdict,
-            record: summary,
-            matchDeltaMs: match.deltaMs,
-            attempts,
-            durationMs: now() - startedAtMs,
-            checkedAt: new Date(now()).toISOString(),
-            reasons,
           }
         }
       }
